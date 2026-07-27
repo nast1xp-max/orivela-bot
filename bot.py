@@ -86,12 +86,12 @@ TARIFFS = {
     "one_photo": {
         "name": "1 ФОТО",
         "photos": 1,
-        "stars": stars_setting("ONE_PHOTO_STARS", 25),
+        "stars": stars_setting("ONE_PHOTO_STARS", 5),
     },
     "five_photos": {
         "name": "5 ФОТО",
         "photos": 5,
-        "stars": stars_setting("FIVE_PHOTOS_STARS", 100),
+        "stars": stars_setting("FIVE_PHOTOS_STARS", 25),
     },
 }
 
