@@ -5,8 +5,8 @@ import contextlib
 import html
 import json
 import logging
+import mimetypes
 import os
-import shutil
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,13 +31,6 @@ from aiogram.types import (
     LabeledPrice,
     Message,
     PreCheckoutQuery,
-)
-from image_processing import (
-    ImageProcessor,
-    ProcessingConfig,
-    is_supported_document,
-    original_suffix,
-    safe_error_message,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -66,8 +59,6 @@ def setting_value(name: str, default: str = "") -> str:
 DATA_DIR = Path(setting_value("DATA_DIR", str(BASE_DIR))).resolve()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_FILE = DATA_DIR / "orivela_orders.sqlite3"
-ORDER_WORK_DIR = DATA_DIR / "orivela_work"
-ORDER_WORK_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def integer_setting(
@@ -87,37 +78,17 @@ def integer_setting(
     return value
 
 
-def float_setting(
-    name: str,
-    default: float,
-    *,
-    minimum: float,
-    maximum: float,
-) -> float:
-    raw_value = setting_value(name, str(default))
-    try:
-        value = float(raw_value)
-    except ValueError as exc:
-        raise RuntimeError(f"Переменная {name} должна быть числом.") from exc
-    if not minimum <= value <= maximum:
-        raise RuntimeError(
-            f"Переменная {name} должна быть от {minimum:g} до {maximum:g}."
-        )
-    return value
-
-
-def load_settings() -> tuple[str, int, str]:
+def load_settings() -> tuple[str, int]:
     token = setting_value("BOT_TOKEN")
     admin_raw = setting_value("ADMIN_ID")
-    openai_api_key = setting_value("OPENAI_API_KEY")
-    if not token or not admin_raw.isdigit() or not openai_api_key:
+    if not token or not admin_raw.isdigit():
         raise RuntimeError(
-            "Задайте переменные BOT_TOKEN, ADMIN_ID и OPENAI_API_KEY на хостинге."
+            "Задайте переменные BOT_TOKEN и ADMIN_ID на хостинге."
         )
-    return token, int(admin_raw), openai_api_key
+    return token, int(admin_raw)
 
 
-BOT_TOKEN, ADMIN_ID, OPENAI_API_KEY = load_settings()
+BOT_TOKEN, ADMIN_ID = load_settings()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -127,47 +98,43 @@ logging.basicConfig(
 logger = logging.getLogger("orivela")
 
 router = Router()
-processing_queue: asyncio.Queue[int] = asyncio.Queue()
-queued_order_ids: set[int] = set()
-processing_worker_task: asyncio.Task[None] | None = None
+admin_upload_lock = asyncio.Lock()
 
-PROCESSING_CONFIG = ProcessingConfig(
-    api_key=OPENAI_API_KEY,
-    model=setting_value("OPENAI_IMAGE_MODEL", "gpt-image-2"),
-    quality=setting_value("OPENAI_IMAGE_QUALITY", "medium"),
-    input_max_edge=integer_setting(
-        "OPENAI_INPUT_MAX_EDGE",
-        2048,
-        minimum=512,
-        maximum=8192,
-    ),
-    output_long_edge=integer_setting(
-        "OPENAI_OUTPUT_LONG_EDGE",
-        1536,
-        minimum=512,
-        maximum=3840,
-    ),
-    output_compression=integer_setting(
-        "OPENAI_OUTPUT_COMPRESSION",
-        95,
-        minimum=0,
-        maximum=100,
-    ),
-    timeout_seconds=float_setting(
-        "OPENAI_TIMEOUT_SECONDS",
-        600,
-        minimum=30,
-        maximum=1800,
-    ),
-    max_retries=integer_setting(
-        "OPENAI_MAX_RETRIES",
-        2,
-        minimum=0,
-        maximum=5,
-    ),
-)
-PROCESSING_CONFIG.validate()
-image_processor = ImageProcessor(PROCESSING_CONFIG)
+SUPPORTED_IMAGE_EXTENSIONS = {
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".heic",
+    ".heif",
+    ".tif",
+    ".tiff",
+    ".dng",
+    ".cr2",
+    ".cr3",
+    ".nef",
+    ".arw",
+    ".rw2",
+    ".orf",
+    ".raf",
+}
+
+
+def is_supported_document(file_name: str | None, mime_type: str | None) -> bool:
+    suffix = Path(file_name or "").suffix.lower()
+    if suffix not in SUPPORTED_IMAGE_EXTENSIONS:
+        return False
+    guessed_type = mimetypes.guess_type(file_name or "")[0]
+    return bool(
+        (mime_type or "").startswith("image/")
+        or (guessed_type or "").startswith("image/")
+        or mime_type in {None, "", "application/octet-stream"}
+    )
+
+
+def safe_error_message(error: Exception) -> str:
+    text = " ".join(str(error).split())
+    return (text or error.__class__.__name__)[:500]
 
 
 def now_iso() -> str:
@@ -226,18 +193,19 @@ class ContactFlow(StatesGroup):
 
 class AdminFlow(StatesGroup):
     reply = State()
+    results = State()
 
 
 TERMS_TEXT = """
 <b>Условия оплаты ORIVELA 🤍</b>
 
-1. ORIVELA оказывает цифровую услугу художественной AI-обработки фотографий в выбранном стиле.
+1. ORIVELA оказывает цифровую услугу художественной обработки фотографий в выбранном стиле.
 2. Итоговая сумма в Telegram Stars показывается до оплаты. Стоимость Stars в обычной валюте зависит от региона, устройства и способа их покупки.
-3. Для выполнения заказа фотографии передаются провайдеру AI-модели OpenAI через API исключительно с целью обработки выбранного клиентом изображения.
-4. Автоматическая AI-обработка начинается после успешной оплаты. Перед выдачей результат проверяет администратор ORIVELA.
-5. Срок зависит от количества фотографий, очереди обработки и времени ручной проверки.
+3. После оплаты фотографии передаются администратору ORIVELA. Для выполнения выбранной обработки администратор может использовать сервисы обработки изображений, включая ChatGPT/OpenAI, исключительно для выполнения заказа.
+4. Обработка запускается администратором вручную. Готовые фотографии отправляются клиенту через этого бота после проверки.
+5. Срок зависит от количества фотографий, очереди заказов и времени ручной обработки.
 6. Клиент подтверждает, что вправе передавать присланные фотографии для обработки. Без отдельного согласия фотографии не публикуются.
-7. Временные локальные копии исходников и результатов удаляются после успешной выдачи заказа.
+7. После успешной выдачи бот удаляет из своей базы ссылки на исходники и готовые фотографии заказа.
 8. Вопросы по оплате и запросы на возврат рассматриваются через /paysupport с учётом стадии выполнения заказа и применимых правил.
 
 Telegram не отвечает за разрешение споров по покупкам у бота — по таким вопросам обращайтесь непосредственно в поддержку ORIVELA.
@@ -387,7 +355,7 @@ def mark_order_paid(
             UPDATE orders
             SET
                 payment_status = 'paid',
-                status = 'queued',
+                status = 'awaiting_result',
                 telegram_payment_charge_id = ?,
                 paid_at = ?
             WHERE id = ? AND user_id = ? AND payment_status != 'paid'
@@ -403,113 +371,64 @@ def mark_order_paid(
         return cursor.rowcount > 0
 
 
-def recover_processing_orders() -> list[int]:
+def migrate_legacy_order_statuses() -> int:
     with db_connect() as connection:
         connection.execute(
             """
             UPDATE orders
-            SET status = 'queued', last_error = NULL
+            SET
+                status = CASE
+                    WHEN status IN ('review', 'approved', 'delivering')
+                         AND result_files_json != '[]'
+                    THEN 'ready'
+                    ELSE 'awaiting_result'
+                END,
+                last_error = NULL
             WHERE payment_status = 'paid'
-              AND status IN ('new', 'queued', 'processing')
+              AND status IN (
+                  'new', 'queued', 'processing', 'review',
+                  'approved', 'delivering', 'failed'
+              )
             """
         )
-        rows = connection.execute(
+        row = connection.execute(
             """
-            SELECT id
+            SELECT COUNT(*) AS count
             FROM orders
-            WHERE payment_status = 'paid' AND status = 'queued'
-            ORDER BY paid_at, id
+            WHERE payment_status = 'paid'
+              AND status IN ('awaiting_result', 'ready')
             """
-        ).fetchall()
+        ).fetchone()
         connection.commit()
-        return [int(row["id"]) for row in rows]
+        return int(row["count"])
 
 
-def claim_order_for_processing(order_id: int) -> bool:
+def save_uploaded_results(order_id: int, results: list[dict]) -> bool:
+    order = get_order(order_id)
+    if order is None or len(results) != expected_result_count(order):
+        return False
     with db_connect() as connection:
         cursor = connection.execute(
             """
             UPDATE orders
             SET
-                status = 'processing',
-                processing_attempts = processing_attempts + 1,
-                processing_started_at = ?,
-                processed_at = NULL,
-                approved_at = NULL,
-                delivered_at = NULL,
-                result_files_json = '[]',
-                last_error = NULL
-            WHERE id = ?
-              AND payment_status = 'paid'
-              AND status = 'queued'
-            """,
-            (now_iso(), order_id),
-        )
-        connection.commit()
-        return cursor.rowcount > 0
-
-
-def save_processing_results(order_id: int, results: list[dict]) -> bool:
-    with db_connect() as connection:
-        cursor = connection.execute(
-            """
-            UPDATE orders
-            SET
-                status = 'review',
+                status = 'ready',
                 result_files_json = ?,
+                processing_attempts = processing_attempts + 1,
                 processed_at = ?,
-                last_error = NULL
-            WHERE id = ? AND status = 'processing'
-            """,
-            (json.dumps(results, ensure_ascii=False), now_iso(), order_id),
-        )
-        connection.commit()
-        return cursor.rowcount > 0
-
-
-def mark_processing_failed(order_id: int, error_message: str) -> None:
-    with db_connect() as connection:
-        connection.execute(
-            """
-            UPDATE orders
-            SET status = 'failed', last_error = ?, result_files_json = '[]'
-            WHERE id = ? AND status = 'processing'
-            """,
-            (error_message, order_id),
-        )
-        connection.commit()
-
-
-def approve_processed_order(order_id: int) -> bool:
-    with db_connect() as connection:
-        cursor = connection.execute(
-            """
-            UPDATE orders
-            SET status = 'approved', approved_at = ?, last_error = NULL
-            WHERE id = ? AND payment_status = 'paid' AND status = 'review'
-            """,
-            (now_iso(), order_id),
-        )
-        connection.commit()
-        return cursor.rowcount > 0
-
-
-def queue_order_for_redo(order_id: int) -> bool:
-    with db_connect() as connection:
-        cursor = connection.execute(
-            """
-            UPDATE orders
-            SET
-                status = 'queued',
-                result_files_json = '[]',
-                approved_at = NULL,
+                approved_at = ?,
                 delivered_at = NULL,
                 last_error = NULL
             WHERE id = ?
               AND payment_status = 'paid'
-              AND status IN ('review', 'approved', 'failed')
+              AND status IN ('awaiting_result', 'ready')
             """,
-            (order_id,),
+            (
+                json.dumps(results, ensure_ascii=False),
+                now_iso(),
+                now_iso(),
+                order_id,
+            ),
         )
         connection.commit()
         return cursor.rowcount > 0
@@ -521,7 +440,7 @@ def begin_order_delivery(order_id: int) -> bool:
             """
             UPDATE orders
             SET status = 'delivering', last_error = NULL
-            WHERE id = ? AND payment_status = 'paid' AND status = 'approved'
+            WHERE id = ? AND payment_status = 'paid' AND status = 'ready'
             """,
             (order_id,),
         )
@@ -529,12 +448,12 @@ def begin_order_delivery(order_id: int) -> bool:
         return cursor.rowcount > 0
 
 
-def restore_approved_order(order_id: int, error_message: str) -> None:
+def restore_ready_order(order_id: int, error_message: str) -> None:
     with db_connect() as connection:
         connection.execute(
             """
             UPDATE orders
-            SET status = 'approved', last_error = ?
+            SET status = 'ready', last_error = ?
             WHERE id = ? AND status = 'delivering'
             """,
             (error_message, order_id),
@@ -603,249 +522,145 @@ def parse_invoice_payload(payload: str) -> tuple[int, int, int] | None:
 
 STATUS_LABELS = {
     "new": "⏳ ждёт оплату",
-    "queued": "🕓 в очереди",
-    "processing": "✨ обрабатывается",
-    "review": "👀 ждёт проверки",
-    "approved": "✅ одобрен",
+    "awaiting_result": "🎨 ждёт готовые фото",
+    "ready": "✅ готов к отправке",
     "delivering": "📤 отправляется",
     "done": "🤍 выдан",
-    "failed": "⚠️ ошибка",
+    "queued": "🎨 ждёт готовые фото",
+    "processing": "🎨 ждёт готовые фото",
+    "review": "✅ готов к отправке",
+    "approved": "✅ готов к отправке",
+    "failed": "🎨 ждёт готовые фото",
 }
 
 
-def order_directory(order_id: int) -> Path:
-    return ORDER_WORK_DIR / f"order_{order_id}"
+def expected_result_count(order: sqlite3.Row) -> int:
+    tariff = TARIFFS.get(order["tariff"])
+    if tariff is None:
+        raise ValueError("Неизвестный тариф заказа.")
+    return int(tariff["photos"])
 
 
-def cleanup_order_directory(order_id: int) -> None:
-    directory = order_directory(order_id)
-    if directory.exists():
-        shutil.rmtree(directory)
+def parse_result_files(order: sqlite3.Row) -> list[dict]:
+    results = json.loads(order["result_files_json"] or "[]")
+    if not isinstance(results, list) or not results:
+        raise ValueError("Для заказа не загружены готовые фотографии.")
+    if len(results) != expected_result_count(order):
+        raise ValueError("Количество готовых фотографий не совпадает с тарифом.")
+    for item in results:
+        if not isinstance(item, dict):
+            raise ValueError("Повреждена запись готовой фотографии.")
+        if not item.get("file_id") and not item.get("path"):
+            raise ValueError("У готовой фотографии отсутствует ссылка на файл.")
+    return results
 
 
-def result_paths_from_order(order: sqlite3.Row) -> list[Path]:
-    raw_results = json.loads(order["result_files_json"] or "[]")
-    paths: list[Path] = []
-    for item in raw_results:
-        relative_path = str(item.get("path", ""))
-        path = (DATA_DIR / relative_path).resolve()
+def manual_order_keyboard(order: sqlite3.Row) -> InlineKeyboardMarkup | None:
+    order_id = int(order["id"])
+    if order["payment_status"] != "paid":
+        return keyboard(
+            [[("⭐ Напомнить об оплате", f"admin:payment:{order_id}")]]
+        )
+    if order["status"] == "done":
+        return None
+    rows: list[list[tuple[str, str]]] = [
+        [("📥 Показать исходники", f"admin:sources:{order_id}")],
+        [("📤 Загрузить готовые фото", f"admin:upload:{order_id}")],
+    ]
+    if order["status"] == "ready":
+        rows.insert(0, [("✅ Отправить клиенту", f"admin:send:{order_id}")])
+        rows.insert(1, [("👀 Показать готовые фото", f"admin:preview:{order_id}")])
+    rows.append([("✍️ Ответить клиенту", f"admin:reply:{order['user_id']}")])
+    return keyboard(rows)
+
+
+def upload_keyboard(order_id: int) -> InlineKeyboardMarkup:
+    return keyboard(
+        [
+            [("✅ Готовые фото загружены", f"admin:upload_done:{order_id}")],
+            [("❌ Отменить загрузку", f"admin:upload_cancel:{order_id}")],
+        ]
+    )
+
+
+def ready_keyboard(order_id: int) -> InlineKeyboardMarkup:
+    return keyboard(
+        [
+            [("✅ Отправить клиенту", f"admin:send:{order_id}")],
+            [("👀 Показать готовые фото", f"admin:preview:{order_id}")],
+            [("🔄 Загрузить заново", f"admin:upload:{order_id}")],
+            [("📥 Показать исходники", f"admin:sources:{order_id}")],
+        ]
+    )
+
+
+async def send_stored_file(
+    bot: Bot,
+    item: dict,
+    chat_id: int,
+    *,
+    caption: str,
+) -> None:
+    if item.get("type") == "photo":
+        await bot.send_photo(
+            chat_id,
+            item["file_id"],
+            caption=caption,
+        )
+        return
+    if item.get("file_id"):
+        await bot.send_document(
+            chat_id,
+            item["file_id"],
+            caption=caption,
+        )
+        return
+    if item.get("path"):
+        path = (DATA_DIR / str(item["path"])).resolve()
         if path != DATA_DIR and DATA_DIR not in path.parents:
             raise ValueError("Недопустимый путь результата в базе данных.")
         if not path.is_file():
             raise FileNotFoundError(f"Файл результата не найден: {path.name}")
-        paths.append(path)
-    if not paths:
-        raise FileNotFoundError("Для заказа нет сохранённых результатов.")
-    return paths
-
-
-def enqueue_processing_order(order_id: int) -> bool:
-    if order_id in queued_order_ids:
-        return False
-    queued_order_ids.add(order_id)
-    processing_queue.put_nowait(order_id)
-    return True
-
-
-async def download_order_source(
-    bot: Bot,
-    item: dict,
-    destination: Path,
-) -> None:
-    telegram_file = await bot.get_file(item["file_id"])
-    if not telegram_file.file_path:
-        raise RuntimeError("Telegram не вернул путь к исходному файлу.")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    await bot.download_file(
-        telegram_file.file_path,
-        destination=destination,
-        timeout=120,
-    )
-    if not destination.exists() or destination.stat().st_size == 0:
-        raise RuntimeError("Не удалось скачать исходную фотографию.")
-
-
-def review_keyboard(order_id: int) -> InlineKeyboardMarkup:
-    return keyboard(
-        [
-            [("✅ Одобрить", f"admin:approve:{order_id}")],
-            [("🔁 Переделать", f"admin:redo:{order_id}")],
-        ]
-    )
-
-
-def approved_keyboard(order_id: int) -> InlineKeyboardMarkup:
-    return keyboard(
-        [
-            [("📤 Отправить клиенту", f"admin:send:{order_id}")],
-            [("🔁 Переделать", f"admin:redo:{order_id}")],
-        ]
-    )
-
-
-async def send_admin_review(
-    bot: Bot,
-    order: sqlite3.Row,
-    result_paths: list[Path],
-) -> None:
-    order_id = int(order["id"])
-    style = STYLES.get(order["style"], order["style"])
-    for index, result_path in enumerate(result_paths, start=1):
         await bot.send_document(
-            ADMIN_ID,
-            FSInputFile(
-                result_path,
-                filename=f"ORIVELA_{order_id}_{index}.jpg",
-            ),
-            caption=(
-                f"ORIVELA №{order_id} • {style}\nРезультат {index}/{len(result_paths)}"
-            ),
-            protect_content=True,
+            chat_id,
+            FSInputFile(path, filename=item.get("file_name") or path.name),
+            caption=caption,
         )
-    await bot.send_message(
-        ADMIN_ID,
-        f"<b>Заказ №{order_id} готов к проверке 👀</b>\n\n"
-        "Сначала внимательно проверьте лицо, руки, фон и цвет. "
-        "После одобрения появится отдельная кнопка отправки клиенту.",
-        reply_markup=review_keyboard(order_id),
-    )
-
-
-async def process_paid_order(bot: Bot, order_id: int) -> None:
-    if not claim_order_for_processing(order_id):
         return
-
-    cleanup_order_directory(order_id)
-    work_dir = order_directory(order_id)
-    input_dir = work_dir / "inputs"
-    output_dir = work_dir / "results"
-    input_dir.mkdir(parents=True, exist_ok=True)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    order = get_order(order_id)
-    if order is None:
-        cleanup_order_directory(order_id)
-        return
-
-    try:
-        files: list[dict] = json.loads(order["files_json"])
-        if not files:
-            raise RuntimeError("В заказе не осталось исходных фотографий.")
-
-        try:
-            await bot.send_message(
-                int(order["user_id"]),
-                f"<b>Начинаем обработку заказа №{order_id} ✨</b>\n\n"
-                "Фотографии поставлены в очередь. После обработки результат "
-                "сначала проверит администратор ORIVELA.",
-            )
-        except (TelegramBadRequest, TelegramForbiddenError):
-            logger.warning(
-                "Не удалось сообщить клиенту о начале заказа №%s",
-                order_id,
-            )
-
-        result_paths: list[Path] = []
-        for index, item in enumerate(files, start=1):
-            if item.get("type") == "photo":
-                suffix = ".jpg"
-            else:
-                suffix = original_suffix(item.get("file_name"))
-            source_path = input_dir / f"source_{index}{suffix}"
-            output_path = output_dir / f"ORIVELA_{order_id}_{index}.jpg"
-
-            await download_order_source(bot, item, source_path)
-            await image_processor.process_file(
-                source_path=source_path,
-                output_path=output_path,
-                style_key=str(order["style"]),
-                wishes=str(order["wishes"]),
-                user_id=int(order["user_id"]),
-            )
-            source_path.unlink(missing_ok=True)
-            result_paths.append(output_path)
-
-        shutil.rmtree(input_dir, ignore_errors=True)
-        stored_results = [
-            {
-                "path": str(path.relative_to(DATA_DIR)),
-                "file_name": path.name,
-            }
-            for path in result_paths
-        ]
-        if not save_processing_results(order_id, stored_results):
-            raise RuntimeError("Статус заказа изменился во время обработки.")
-
-        try:
-            await send_admin_review(bot, order, result_paths)
-        except Exception:
-            logger.exception(
-                "Результаты заказа №%s готовы, но превью администратору не доставлено",
-                order_id,
-            )
-            with contextlib.suppress(TelegramAPIError):
-                await bot.send_message(
-                    ADMIN_ID,
-                    f"Результаты заказа №{order_id} сохранены, но файлы превью "
-                    "не отправились. Используйте /order "
-                    f"{order_id}, чтобы открыть управление.",
-                )
-
-        try:
-            await bot.send_message(
-                int(order["user_id"]),
-                f"<b>Обработка заказа №{order_id} завершена 🤍</b>\n\n"
-                "Сейчас результат проходит финальную проверку. "
-                "После одобрения бот отправит готовые фотографии в этот чат.",
-            )
-        except (TelegramBadRequest, TelegramForbiddenError):
-            logger.warning(
-                "Не удалось сообщить клиенту о проверке заказа №%s",
-                order_id,
-            )
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        error_message = safe_error_message(exc)
-        logger.exception("Ошибка автоматической обработки заказа №%s", order_id)
-        cleanup_order_directory(order_id)
-        mark_processing_failed(order_id, error_message)
-        with contextlib.suppress(TelegramAPIError):
-            await bot.send_message(
-                ADMIN_ID,
-                f"<b>⚠️ Ошибка обработки заказа №{order_id}</b>\n\n"
-                f"<code>{html.escape(error_message)}</code>\n\n"
-                "Проверьте баланс и доступ к OpenAI API, затем повторите заказ.",
-                reply_markup=keyboard(
-                    [[("🔁 Повторить обработку", f"admin:redo:{order_id}")]]
-                ),
-            )
-        with contextlib.suppress(TelegramAPIError):
-            await bot.send_message(
-                int(order["user_id"]),
-                f"Обработка заказа №{order_id} временно задерживается. "
-                "Администратор уже получил уведомление — повторно оплачивать "
-                "заказ не нужно 🤍",
-            )
+    raise ValueError("В записи фотографии отсутствует Telegram file_id.")
 
 
-async def processing_worker(bot: Bot) -> None:
-    logger.info("ORIVELA processing worker started")
-    while True:
-        order_id = await processing_queue.get()
-        try:
-            await process_paid_order(bot, order_id)
-        except Exception as exc:
-            error_message = safe_error_message(exc)
-            logger.exception(
-                "Необработанная ошибка worker для заказа №%s",
-                order_id,
-            )
-            with contextlib.suppress(Exception):
-                mark_processing_failed(order_id, error_message)
-        finally:
-            queued_order_ids.discard(order_id)
-            processing_queue.task_done()
+async def send_order_sources(bot: Bot, order: sqlite3.Row) -> None:
+    files = json.loads(order["files_json"] or "[]")
+    if not files:
+        raise ValueError("Исходники заказа уже удалены или недоступны.")
+    style = STYLES.get(order["style"], order["style"])
+    wishes = html.escape(order["wishes"])
+    for index, item in enumerate(files, start=1):
+        await send_stored_file(
+            bot,
+            item,
+            ADMIN_ID,
+            caption=(
+                f"Исходник заказа №{order['id']} • {index}/{len(files)}\n"
+                f"Стиль: {style}\nПожелания: {wishes}"
+            ),
+        )
+
+
+async def send_result_preview(bot: Bot, order: sqlite3.Row) -> None:
+    results = parse_result_files(order)
+    style = STYLES.get(order["style"], order["style"])
+    for index, item in enumerate(results, start=1):
+        await send_stored_file(
+            bot,
+            item,
+            ADMIN_ID,
+            caption=(
+                f"Готовое фото заказа №{order['id']} • {index}/{len(results)}\n"
+                f"Стиль: {style}"
+            ),
+        )
 
 
 async def send_order_invoice(bot: Bot, order: sqlite3.Row) -> None:
@@ -1006,7 +821,7 @@ async def callback_faq(callback: CallbackQuery, state: FSMContext) -> None:
 <b>ЧАСТЫЕ ВОПРОСЫ ORIVELA 🤍</b>
 
 <b>Сколько занимает обработка?</b>
-Обработка запускается автоматически после оплаты. Срок зависит от количества фотографий, очереди и времени финальной проверки.
+После оплаты заказ получает администратор и обрабатывает его вручную. Срок зависит от количества фотографий и очереди.
 
 <b>Как проходит оплата?</b>
 Через защищённый счёт Telegram Stars внутри бота. После успешной оплаты бот сразу пришлёт подтверждение.
@@ -1015,13 +830,13 @@ async def callback_faq(callback: CallbackQuery, state: FSMContext) -> None:
 JPG, JPEG, PNG, WEBP, HEIC, TIFF и основные форматы RAW.
 
 <b>Кто проверяет результат?</b>
-Перед отправкой администратор ORIVELA проверяет обработанные фотографии и при необходимости запускает их повторно.
+Администратор ORIVELA самостоятельно обрабатывает и проверяет фотографии, а затем загружает готовый результат в бот.
 
 <b>Будет ли изменено лицо или фигура?</b>
 Задача обработки — сохранить внешность, черты лица, фигуру, позу и фон. Каждый результат дополнительно проходит ручную проверку.
 
 <b>Будут ли фотографии опубликованы?</b>
-Без вашего согласия фотографии не публикуются. Временные локальные копии удаляются после выдачи заказа.
+Без вашего согласия фотографии не публикуются. После выдачи бот удаляет из базы ссылки на файлы заказа.
 """.strip()
     markup = keyboard(
         [
@@ -1607,19 +1422,15 @@ async def successful_payment(message: Message, bot: Bot) -> None:
         return
 
     tariff = TARIFFS.get(order["tariff"], {"name": order["tariff"]})
-    enqueue_processing_order(order_id)
     await message.answer(
         f"<b>Оплата заказа №{order_id} прошла успешно ✅</b>\n\n"
         f"Получено: <b>{stars_amount} ⭐</b>\n"
-        "Фотографии поставлены в автоматическую очередь обработки. "
-        "Перед отправкой результат обязательно проверит администратор ORIVELA.",
+        "Заказ передан администратору ORIVELA на обработку. "
+        "Когда фотографии будут готовы, бот автоматически отправит их в этот чат.",
         reply_markup=main_menu(),
     )
-    admin_markup = keyboard(
-        [
-            [("✍️ Ответить клиенту", f"admin:reply:{user_id}")],
-        ]
-    )
+    paid_order = get_order(order_id)
+    admin_markup = manual_order_keyboard(paid_order) if paid_order else None
     try:
         await bot.send_message(
             ADMIN_ID,
@@ -1628,7 +1439,9 @@ async def successful_payment(message: Message, bot: Bot) -> None:
             f"{html.escape(order['full_name'])}</a>\n"
             f"Тариф: <b>{tariff['name']}</b>\n"
             f"Получено: <b>{stars_amount} ⭐</b>\n"
-            "Статус: <b>🕓 поставлен в очередь</b>\n"
+            "Статус: <b>🎨 ждёт готовые фото</b>\n\n"
+            "Обработайте исходники в ChatGPT, затем нажмите "
+            "«Загрузить готовые фото».\n\n"
             f"Charge ID для возможного возврата:\n"
             f"<code>{html.escape(payment.telegram_payment_charge_id)}</code>",
             reply_markup=admin_markup,
@@ -1708,8 +1521,8 @@ async def admin_send_reply(message: Message, state: FSMContext, bot: Bot) -> Non
     await state.clear()
 
 
-@router.callback_query(F.data.startswith("admin:approve:"))
-async def admin_approve_result(callback: CallbackQuery) -> None:
+@router.callback_query(F.data.startswith("admin:sources:"))
+async def admin_show_sources(callback: CallbackQuery, bot: Bot) -> None:
     if callback.from_user.id != ADMIN_ID:
         await callback.answer(
             "Эта кнопка доступна только администратору.", show_alert=True
@@ -1720,33 +1533,48 @@ async def admin_approve_result(callback: CallbackQuery) -> None:
     if order is None:
         await callback.answer("Заказ не найден.", show_alert=True)
         return
-    if order["status"] == "approved":
-        await callback.answer("Результат уже одобрен.", show_alert=True)
-        return
-    if not approve_processed_order(order_id):
-        await callback.answer(
-            "Одобрить можно только результат, ожидающий проверки.",
-            show_alert=True,
-        )
-        return
+    await callback.answer("Отправляю исходники…")
     try:
-        await callback.message.edit_text(
-            f"<b>Заказ №{order_id} одобрен ✅</b>\n\n"
-            "Теперь готовые фотографии можно отправить клиенту.",
-            reply_markup=approved_keyboard(order_id),
-        )
-    except TelegramBadRequest:
+        await send_order_sources(bot, order)
+    except (KeyError, ValueError, json.JSONDecodeError, TelegramAPIError) as exc:
         await callback.message.answer(
-            f"Заказ №{order_id} одобрен. Можно отправлять клиенту.",
-            reply_markup=approved_keyboard(order_id),
+            f"Не удалось показать исходники заказа №{order_id}: "
+            f"<code>{html.escape(safe_error_message(exc))}</code>"
         )
-    await callback.answer("Результат одобрен.")
 
 
-@router.callback_query(F.data.startswith("admin:redo:"))
-async def admin_redo_result(
+@router.callback_query(F.data.startswith("admin:preview:"))
+async def admin_show_result_preview(callback: CallbackQuery, bot: Bot) -> None:
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer(
+            "Эта кнопка доступна только администратору.", show_alert=True
+        )
+        return
+    order_id = int(callback.data.rsplit(":", 1)[1])
+    order = get_order(order_id)
+    if order is None:
+        await callback.answer("Заказ не найден.", show_alert=True)
+        return
+    await callback.answer("Отправляю готовые фото…")
+    try:
+        await send_result_preview(bot, order)
+    except (
+        FileNotFoundError,
+        KeyError,
+        ValueError,
+        json.JSONDecodeError,
+        TelegramAPIError,
+    ) as exc:
+        await callback.message.answer(
+            f"Не удалось показать результат заказа №{order_id}: "
+            f"<code>{html.escape(safe_error_message(exc))}</code>"
+        )
+
+
+@router.callback_query(F.data.startswith("admin:upload:"))
+async def admin_upload_start(
     callback: CallbackQuery,
-    bot: Bot,
+    state: FSMContext,
 ) -> None:
     if callback.from_user.id != ADMIN_ID:
         await callback.answer(
@@ -1758,24 +1586,193 @@ async def admin_redo_result(
     if order is None:
         await callback.answer("Заказ не найден.", show_alert=True)
         return
-    if not queue_order_for_redo(order_id):
+    if order["payment_status"] != "paid":
+        await callback.answer("Сначала клиент должен оплатить заказ.", show_alert=True)
+        return
+    if order["status"] in {"done", "delivering"}:
         await callback.answer(
-            "Сейчас этот заказ нельзя поставить на повторную обработку.",
-            show_alert=True,
+            "Этот заказ уже отправлен или отправляется.", show_alert=True
         )
         return
 
-    cleanup_order_directory(order_id)
-    enqueue_processing_order(order_id)
-    await callback.answer("Заказ снова поставлен в очередь.")
-    with contextlib.suppress(TelegramBadRequest):
-        await callback.message.edit_reply_markup(reply_markup=None)
-    with contextlib.suppress(TelegramAPIError):
-        await bot.send_message(
-            int(order["user_id"]),
-            f"Администратор отправил заказ №{order_id} на повторную обработку. "
-            "Доплачивать ничего не нужно 🤍",
+    expected = expected_result_count(order)
+    await state.set_state(AdminFlow.results)
+    await state.set_data(
+        {
+            "upload_order_id": order_id,
+            "upload_expected": expected,
+            "upload_files": [],
+        }
+    )
+    await callback.message.answer(
+        f"<b>Загрузка результата заказа №{order_id}</b>\n\n"
+        f"Пришлите ровно <b>{expected}</b> готовых фото по одному.\n"
+        "Лучше отправлять как <b>файл</b>, чтобы Telegram не снижал качество.\n\n"
+        "Когда всё загрузите, нажмите кнопку ниже. Старый результат, если он "
+        "есть, сохранится до завершения новой загрузки.",
+        reply_markup=upload_keyboard(order_id),
+    )
+    await callback.answer()
+
+
+async def add_admin_result_file(
+    message: Message,
+    state: FSMContext,
+    item: dict,
+) -> None:
+    if message.from_user.id != ADMIN_ID:
+        return
+    async with admin_upload_lock:
+        data = await state.get_data()
+        order_id = data.get("upload_order_id")
+        expected = int(data.get("upload_expected", 0))
+        if not order_id or expected <= 0:
+            await state.clear()
+            await message.answer(
+                "Сессия загрузки потеряна. Откройте заказ командой /order НОМЕР."
+            )
+            return
+        order = get_order(int(order_id))
+        if (
+            order is None
+            or order["payment_status"] != "paid"
+            or order["status"] in {"done", "delivering"}
+        ):
+            await state.clear()
+            await message.answer("Этот заказ больше нельзя изменять.")
+            return
+
+        files = list(data.get("upload_files", []))
+        if len(files) >= expected:
+            await message.answer(
+                f"Для заказа №{order_id} уже загружено {expected}/{expected}. "
+                "Нажмите «Готовые фото загружены» или отмените загрузку.",
+                reply_markup=upload_keyboard(int(order_id)),
+            )
+            return
+        files.append(item)
+        await state.update_data(upload_files=files)
+        if len(files) == expected:
+            text = (
+                f"Загружено <b>{len(files)}/{expected}</b> ✅\n\n"
+                "Теперь нажмите «Готовые фото загружены». "
+                "Клиенту пока ничего не отправлено."
+            )
+        else:
+            text = (
+                f"Загружено <b>{len(files)}/{expected}</b>. "
+                "Пришлите следующее фото."
+            )
+    await message.answer(text, reply_markup=upload_keyboard(int(order_id)))
+
+
+@router.message(AdminFlow.results, F.photo)
+async def admin_receive_result_photo(message: Message, state: FSMContext) -> None:
+    await add_admin_result_file(
+        message,
+        state,
+        {
+            "type": "photo",
+            "file_id": message.photo[-1].file_id,
+            "file_name": f"ORIVELA_{message.message_id}.jpg",
+            "mime_type": "image/jpeg",
+        },
+    )
+
+
+@router.message(AdminFlow.results, F.document)
+async def admin_receive_result_document(message: Message, state: FSMContext) -> None:
+    document = message.document
+    if not is_supported_document(document.file_name, document.mime_type):
+        await message.answer(
+            "Пришлите изображение в формате JPG, PNG, WEBP, HEIC, TIFF или RAW."
         )
+        return
+    await add_admin_result_file(
+        message,
+        state,
+        {
+            "type": "document",
+            "file_id": document.file_id,
+            "file_name": document.file_name or f"ORIVELA_{message.message_id}",
+            "mime_type": document.mime_type,
+        },
+    )
+
+
+@router.message(AdminFlow.results)
+async def admin_wrong_result_content(message: Message) -> None:
+    if message.from_user.id == ADMIN_ID:
+        await message.answer(
+            "Сейчас ожидается готовая фотография. Отправьте её как фото или файл."
+        )
+
+
+@router.callback_query(F.data.startswith("admin:upload_done:"))
+async def admin_upload_finish(
+    callback: CallbackQuery,
+    state: FSMContext,
+) -> None:
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer(
+            "Эта кнопка доступна только администратору.", show_alert=True
+        )
+        return
+    order_id = int(callback.data.rsplit(":", 1)[1])
+    async with admin_upload_lock:
+        data = await state.get_data()
+        if data.get("upload_order_id") != order_id:
+            await callback.answer(
+                "Сессия загрузки не найдена. "
+                "Нажмите «Загрузить готовые фото» ещё раз.",
+                show_alert=True,
+            )
+            return
+        files = list(data.get("upload_files", []))
+        expected = int(data.get("upload_expected", 0))
+        if len(files) != expected:
+            await callback.answer(
+                f"Загружено {len(files)} из {expected}. Добавьте недостающие фото.",
+                show_alert=True,
+            )
+            return
+        if not save_uploaded_results(order_id, files):
+            await callback.answer(
+                "Не удалось сохранить результат: проверьте статус заказа.",
+                show_alert=True,
+            )
+            return
+        await state.clear()
+    await callback.answer("Готовые фото сохранены.")
+    await callback.message.answer(
+        f"<b>Заказ №{order_id} готов к отправке ✅</b>\n\n"
+        f"Сохранено фотографий: <b>{len(files)}</b>. "
+        "Нажмите «Показать готовые фото» для проверки или сразу "
+        "«Отправить клиенту».",
+        reply_markup=ready_keyboard(order_id),
+    )
+
+
+@router.callback_query(F.data.startswith("admin:upload_cancel:"))
+async def admin_upload_cancel(
+    callback: CallbackQuery,
+    state: FSMContext,
+) -> None:
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer(
+            "Эта кнопка доступна только администратору.", show_alert=True
+        )
+        return
+    order_id = int(callback.data.rsplit(":", 1)[1])
+    async with admin_upload_lock:
+        data = await state.get_data()
+        if data.get("upload_order_id") == order_id:
+            await state.clear()
+    await callback.answer("Загрузка отменена.")
+    await callback.message.answer(
+        f"Загрузка для заказа №{order_id} отменена. "
+        "Ранее сохранённый результат не изменён."
+    )
 
 
 @router.callback_query(F.data.startswith("admin:send:"))
@@ -1796,30 +1793,31 @@ async def admin_send_result(
     if order["status"] == "done":
         await callback.answer("Этот заказ уже отправлен клиенту.", show_alert=True)
         return
+    try:
+        results = parse_result_files(order)
+    except (ValueError, json.JSONDecodeError) as exc:
+        await callback.answer(safe_error_message(exc), show_alert=True)
+        return
     if not begin_order_delivery(order_id):
         await callback.answer(
-            "Сначала нажмите «Одобрить» или дождитесь завершения обработки.",
+            "Сначала загрузите полный комплект готовых фотографий.",
             show_alert=True,
         )
         return
 
     try:
-        result_paths = result_paths_from_order(order)
         await callback.answer("Отправляю готовые фотографии…")
         await bot.send_message(
             int(order["user_id"]),
             f"<b>Ваш заказ №{order_id} готов 🤍</b>\n\n"
             "Отправляем фотографии в исходном качестве:",
         )
-        for index, result_path in enumerate(result_paths, start=1):
-            await bot.send_document(
+        for index, item in enumerate(results, start=1):
+            await send_stored_file(
+                bot,
+                item,
                 int(order["user_id"]),
-                FSInputFile(
-                    result_path,
-                    filename=f"ORIVELA_{order_id}_{index}.jpg",
-                ),
-                caption=f"ORIVELA • {index}/{len(result_paths)}",
-                protect_content=True,
+                caption=f"ORIVELA • {index}/{len(results)}",
             )
         await bot.send_message(
             int(order["user_id"]),
@@ -1832,20 +1830,19 @@ async def admin_send_result(
     except Exception as exc:
         error_message = safe_error_message(exc)
         logger.exception("Не удалось выдать заказ №%s", order_id)
-        restore_approved_order(order_id, error_message)
+        restore_ready_order(order_id, error_message)
         await callback.message.answer(
             f"Не удалось полностью отправить заказ №{order_id}. "
             "Файлы сохранены; нажмите «Отправить клиенту» ещё раз.\n\n"
             f"<code>{html.escape(error_message)}</code>",
-            reply_markup=approved_keyboard(order_id),
+            reply_markup=ready_keyboard(order_id),
         )
         return
 
-    cleanup_order_directory(order_id)
     with contextlib.suppress(TelegramBadRequest):
         await callback.message.edit_reply_markup(reply_markup=None)
     await callback.message.answer(
-        f"Заказ №{order_id} отправлен клиенту, временные файлы удалены ✅"
+        f"Заказ №{order_id} отправлен клиенту, ссылки на файлы очищены ✅"
     )
 
 
@@ -1862,8 +1859,7 @@ async def admin_done(callback: CallbackQuery) -> None:
         await callback.answer("Заказ не найден.", show_alert=True)
         return
     await callback.answer(
-        "Это старая кнопка. В новой версии бот сам обработает заказ, "
-        "а затем покажет кнопки проверки и отправки.",
+        "Это старая кнопка. Откройте заказ командой /order НОМЕР.",
         show_alert=True,
     )
 
@@ -1891,45 +1887,16 @@ async def admin_order(message: Message, bot: Bot) -> None:
         f"Тариф: <b>{tariff['name']}</b>\n"
         f"Стиль: <b>{style}</b>\n"
         f"Статус: <b>{status}</b>\n"
-        f"Попыток обработки: {order['processing_attempts']}"
+        f"Загрузок результата: {order['processing_attempts']}"
     )
     if order["last_error"]:
         text += f"\nОшибка: <code>{html.escape(order['last_error'])}</code>"
-
-    markup: InlineKeyboardMarkup | None = None
-    if order["status"] in {"review", "approved"}:
+    if order["status"] == "ready":
         try:
-            result_paths = result_paths_from_order(order)
-            for index, result_path in enumerate(result_paths, start=1):
-                await bot.send_document(
-                    ADMIN_ID,
-                    FSInputFile(
-                        result_path,
-                        filename=f"ORIVELA_{order_id}_{index}.jpg",
-                    ),
-                    caption=f"Повторное превью №{order_id} • {index}/{len(result_paths)}",
-                    protect_content=True,
-                )
-        except (
-            FileNotFoundError,
-            ValueError,
-            json.JSONDecodeError,
-            TelegramAPIError,
-        ) as exc:
-            text += (
-                "\nФайлы результата недоступны: "
-                f"<code>{html.escape(safe_error_message(exc))}</code>"
-            )
-        markup = (
-            review_keyboard(order_id)
-            if order["status"] == "review"
-            else approved_keyboard(order_id)
-        )
-    elif order["status"] == "failed":
-        markup = keyboard([[("🔁 Повторить обработку", f"admin:redo:{order_id}")]])
-    elif order["payment_status"] != "paid":
-        markup = keyboard([[("⭐ Напомнить об оплате", f"admin:payment:{order_id}")]])
-    await message.answer(text, reply_markup=markup)
+            text += f"\nГотовых фото: <b>{len(parse_result_files(order))}</b>"
+        except (ValueError, json.JSONDecodeError) as exc:
+            text += f"\nОшибка комплекта: <code>{html.escape(safe_error_message(exc))}</code>"
+    await message.answer(text, reply_markup=manual_order_keyboard(order))
 
 
 @router.message(Command("orders"))
@@ -1964,15 +1931,8 @@ async def fallback(message: Message) -> None:
 
 
 async def on_startup(bot: Bot) -> None:
-    global processing_worker_task
     init_db()
-    processing_worker_task = asyncio.create_task(
-        processing_worker(bot),
-        name="orivela-processing-worker",
-    )
-    recovered_order_ids = recover_processing_orders()
-    for order_id in recovered_order_ids:
-        enqueue_processing_order(order_id)
+    pending_orders = migrate_legacy_order_statuses()
     await bot.set_my_commands(
         [
             BotCommand(command="start", description="Главное меню"),
@@ -1989,9 +1949,9 @@ async def on_startup(bot: Bot) -> None:
             ADMIN_ID,
             "ORIVELA-бот запущен и готов принимать заказы 🤍\n\n"
             "Оплата через Telegram Stars включена.\n"
-            f"Автообработка: {PROCESSING_CONFIG.model}, "
-            f"качество {PROCESSING_CONFIG.quality}.\n"
-            f"Восстановлено заказов в очереди: {len(recovered_order_ids)}.\n\n"
+            "Режим обработки: ручная загрузка готовых фото, "
+            "OpenAI API не требуется.\n"
+            f"Оплаченных заказов в работе: {pending_orders}.\n\n"
             "Команда /orders покажет последние заказы, "
             "/order НОМЕР — управление одним заказом.",
         )
@@ -2000,13 +1960,6 @@ async def on_startup(bot: Bot) -> None:
 
 
 async def on_shutdown(bot: Bot) -> None:
-    global processing_worker_task
-    if processing_worker_task is not None:
-        processing_worker_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await processing_worker_task
-        processing_worker_task = None
-    await asyncio.to_thread(image_processor.close)
     await bot.session.close()
 
 

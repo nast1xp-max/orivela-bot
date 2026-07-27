@@ -8,6 +8,6 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bot.py image_processing.py ./
+COPY bot.py ./
 
 CMD ["python", "bot.py"]
