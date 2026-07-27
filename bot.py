@@ -6,13 +6,17 @@ import json
 import logging
 import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramForbiddenError,
+)
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -21,9 +25,10 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LabeledPrice,
     Message,
+    PreCheckoutQuery,
 )
-
 
 BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = BASE_DIR / ".env"
@@ -62,14 +67,45 @@ logger = logging.getLogger("orivela")
 router = Router()
 
 
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def stars_setting(name: str, default: int) -> int:
+    raw_value = os.environ.get(name, str(default)).strip()
+    try:
+        value = int(raw_value)
+    except ValueError as exc:
+        raise RuntimeError(f"Переменная {name} должна быть целым числом.") from exc
+    if not 5 <= value <= 100_000:
+        raise RuntimeError(f"Переменная {name} должна быть от 5 до 100000.")
+    return value
+
+
 TARIFFS = {
-    "mini": {"name": "MINI", "photos": 5, "price": "390 ₽"},
-    "standard": {"name": "STANDARD", "photos": 10, "price": "590 ₽"},
-    "premium": {"name": "PREMIUM", "photos": 20, "price": "990 ₽"},
+    "mini": {
+        "name": "MINI",
+        "photos": 5,
+        "price": "390 ₽",
+        "stars": stars_setting("MINI_STARS", 240),
+    },
+    "standard": {
+        "name": "STANDARD",
+        "photos": 10,
+        "price": "590 ₽",
+        "stars": stars_setting("STANDARD_STARS", 360),
+    },
+    "premium": {
+        "name": "PREMIUM",
+        "photos": 20,
+        "price": "990 ₽",
+        "stars": stars_setting("PREMIUM_STARS", 600),
+    },
     "individual": {
         "name": "ИНДИВИДУАЛЬНЫЙ",
         "photos": None,
         "price": "после просмотра",
+        "stars": None,
     },
 }
 
@@ -108,6 +144,23 @@ class ContactFlow(StatesGroup):
 
 class AdminFlow(StatesGroup):
     reply = State()
+    price = State()
+
+
+TERMS_TEXT = """
+<b>Условия оплаты ORIVELA 🤍</b>
+
+1. ORIVELA оказывает цифровую услугу художественной AI-обработки фотографий в выбранном стиле.
+2. Итоговая сумма в Telegram Stars показывается до оплаты. Стоимость Stars в обычной валюте зависит от региона, устройства и способа их покупки.
+3. Обработка начинается после успешной оплаты и уточнения необходимых деталей заказа.
+4. Обычный срок выполнения — 1–3 дня. Срочный срок предварительно согласовывается с администратором.
+5. Клиент подтверждает, что вправе передавать присланные фотографии для обработки. Без отдельного согласия фотографии не публикуются.
+6. Вопросы по оплате и запросы на возврат рассматриваются через /paysupport с учётом стадии выполнения заказа и применимых правил.
+
+Telegram не отвечает за разрешение споров по покупкам у бота — по таким вопросам обращайтесь непосредственно в поддержку ORIVELA.
+
+Нажимая «Принимаю условия», вы подтверждаете согласие с этими условиями и просите начать выполнение услуги после оплаты.
+""".strip()
 
 
 def db_connect() -> sqlite3.Connection:
@@ -130,10 +183,31 @@ def init_db() -> None:
                 wishes TEXT NOT NULL,
                 files_json TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'new',
+                payment_status TEXT NOT NULL DEFAULT 'pending',
+                stars_amount INTEGER,
+                terms_accepted_at TEXT,
+                telegram_payment_charge_id TEXT,
+                paid_at TEXT,
                 created_at TEXT NOT NULL
             )
             """
         )
+        existing_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(orders)").fetchall()
+        }
+        migrations = {
+            "payment_status": "TEXT NOT NULL DEFAULT 'pending'",
+            "stars_amount": "INTEGER",
+            "terms_accepted_at": "TEXT",
+            "telegram_payment_charge_id": "TEXT",
+            "paid_at": "TEXT",
+        }
+        for column_name, definition in migrations.items():
+            if column_name not in existing_columns:
+                connection.execute(
+                    f"ALTER TABLE orders ADD COLUMN {column_name} {definition}"
+                )
         connection.commit()
 
 
@@ -146,13 +220,17 @@ def save_order(
     style: str,
     wishes: str,
     files: list[dict],
+    stars_amount: int | None,
 ) -> int:
     with db_connect() as connection:
         cursor = connection.execute(
             """
             INSERT INTO orders
-                (user_id, username, full_name, tariff, style, wishes, files_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (
+                    user_id, username, full_name, tariff, style, wishes,
+                    files_json, stars_amount, created_at
+                )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 user_id,
@@ -162,7 +240,8 @@ def save_order(
                 style,
                 wishes,
                 json.dumps(files, ensure_ascii=False),
-                datetime.now().isoformat(timespec="seconds"),
+                stars_amount,
+                now_iso(),
             ),
         )
         connection.commit()
@@ -185,6 +264,61 @@ def get_order(order_id: int) -> sqlite3.Row | None:
         ).fetchone()
 
 
+def accept_order_terms(order_id: int, user_id: int) -> bool:
+    with db_connect() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE orders
+            SET terms_accepted_at = COALESCE(terms_accepted_at, ?)
+            WHERE id = ? AND user_id = ? AND payment_status != 'paid'
+            """,
+            (now_iso(), order_id, user_id),
+        )
+        connection.commit()
+        return cursor.rowcount > 0
+
+
+def set_order_stars_amount(order_id: int, stars_amount: int) -> bool:
+    with db_connect() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE orders
+            SET stars_amount = ?, terms_accepted_at = NULL
+            WHERE id = ? AND payment_status != 'paid'
+            """,
+            (stars_amount, order_id),
+        )
+        connection.commit()
+        return cursor.rowcount > 0
+
+
+def mark_order_paid(
+    *,
+    order_id: int,
+    user_id: int,
+    telegram_payment_charge_id: str,
+) -> bool:
+    with db_connect() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE orders
+            SET
+                payment_status = 'paid',
+                telegram_payment_charge_id = ?,
+                paid_at = ?
+            WHERE id = ? AND user_id = ? AND payment_status != 'paid'
+            """,
+            (
+                telegram_payment_charge_id,
+                now_iso(),
+                order_id,
+                user_id,
+            ),
+        )
+        connection.commit()
+        return cursor.rowcount > 0
+
+
 def finish_order(order_id: int) -> bool:
     with db_connect() as connection:
         cursor = connection.execute(
@@ -201,6 +335,71 @@ def keyboard(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text=text, callback_data=data) for text, data in row]
             for row in rows
         ]
+    )
+
+
+def tariff_price_text(tariff: dict) -> str:
+    stars = tariff.get("stars")
+    if stars is None:
+        return "цена после просмотра"
+    return f"{stars} ⭐ (ориентир {tariff['price']})"
+
+
+def payment_keyboard(order_id: int) -> InlineKeyboardMarkup:
+    return keyboard(
+        [
+            [("📄 Условия оплаты", f"payment:terms:{order_id}")],
+            [("✅ Принимаю условия", f"payment:accept:{order_id}")],
+            [("⬅️ Главное меню", "menu:main")],
+        ]
+    )
+
+
+def invoice_payload(order_id: int, user_id: int, stars_amount: int) -> str:
+    return f"orivela:{order_id}:{user_id}:{stars_amount}"
+
+
+def parse_invoice_payload(payload: str) -> tuple[int, int, int] | None:
+    parts = payload.split(":")
+    if len(parts) != 4 or parts[0] != "orivela":
+        return None
+    try:
+        order_id, user_id, stars_amount = map(int, parts[1:])
+    except ValueError:
+        return None
+    if order_id <= 0 or user_id <= 0 or stars_amount <= 0:
+        return None
+    return order_id, user_id, stars_amount
+
+
+async def send_order_invoice(bot: Bot, order: sqlite3.Row) -> None:
+    stars_amount = order["stars_amount"]
+    if stars_amount is None:
+        raise ValueError("Для заказа ещё не назначена цена в Stars.")
+    tariff = TARIFFS.get(order["tariff"], {"name": order["tariff"], "photos": None})
+    photos = tariff.get("photos")
+    details = (
+        f"{photos} фотографий, заказ №{order['id']}"
+        if photos is not None
+        else f"Индивидуальная обработка, заказ №{order['id']}"
+    )
+    await bot.send_invoice(
+        chat_id=int(order["user_id"]),
+        title=f"ORIVELA • {tariff['name']}",
+        description=details,
+        payload=invoice_payload(
+            int(order["id"]), int(order["user_id"]), int(stars_amount)
+        ),
+        currency="XTR",
+        prices=[
+            LabeledPrice(
+                label=f"Обработка ORIVELA №{order['id']}",
+                amount=int(stars_amount),
+            )
+        ],
+        provider_token="",
+        start_parameter=f"orivela_order_{order['id']}",
+        protect_content=True,
     )
 
 
@@ -255,6 +454,25 @@ async def command_myid(message: Message) -> None:
     await message.answer(f"Ваш Telegram ID: <code>{message.from_user.id}</code>")
 
 
+@router.message(Command("terms"))
+async def command_terms(message: Message) -> None:
+    await message.answer(TERMS_TEXT, reply_markup=main_menu())
+
+
+@router.message(Command("paysupport", "support"))
+async def command_payment_support(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await state.set_state(ContactFlow.message)
+    await message.answer(
+        "<b>Поддержка по оплате ORIVELA 🤍</b>\n\n"
+        "Опишите проблему следующим сообщением. Укажите номер заказа, "
+        "но не отправляйте данные банковской карты, пароли и коды подтверждения.\n\n"
+        "Telegram не рассматривает споры по покупкам у бота — сообщение "
+        "будет передано непосредственно администратору ORIVELA.",
+        reply_markup=back_to_menu(),
+    )
+
+
 @router.message(Command("cancel"))
 async def command_cancel(message: Message, state: FSMContext) -> None:
     await state.clear()
@@ -270,19 +488,24 @@ async def callback_main(callback: CallbackQuery, state: FSMContext) -> None:
 @router.callback_query(F.data == "menu:prices")
 async def callback_prices(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
-    text = """
+    text = f"""
 <b>Стоимость обработки в ORIVELA 🤍</b>
 
 <b>MINI</b>
-5 фотографий — 390 ₽
+5 фотографий — {TARIFFS["mini"]["stars"]} ⭐
+ориентировочно 390 ₽
 
 <b>STANDARD</b>
-10 фотографий — 590 ₽
+10 фотографий — {TARIFFS["standard"]["stars"]} ⭐
+ориентировочно 590 ₽
 
 <b>PREMIUM</b>
-20 фотографий — 990 ₽
+20 фотографий — {TARIFFS["premium"]["stars"]} ⭐
+ориентировочно 990 ₽
 
 Индивидуальный заказ рассчитывается после просмотра фотографий.
+
+Оплата проходит внутри Telegram. Точная стоимость Stars в рублях зависит от региона, устройства и способа покупки.
 """.strip()
     markup = keyboard(
         [
@@ -319,6 +542,9 @@ async def callback_faq(callback: CallbackQuery, state: FSMContext) -> None:
 
 <b>Сколько занимает обработка?</b>
 Обычно 1–3 дня после оплаты и согласования заказа.
+
+<b>Как проходит оплата?</b>
+Через защищённый счёт Telegram Stars внутри бота. После успешной оплаты бот сразу пришлёт подтверждение.
 
 <b>Какие форматы принимаются?</b>
 JPG, PNG, HEIC и RAW.
@@ -363,13 +589,11 @@ async def receive_contact(message: Message, bot: Bot, state: FSMContext) -> None
     username = f"@{html.escape(user.username)}" if user.username else "не указан"
     context = (
         f"<b>💬 Новый вопрос клиента</b>\n"
-        f"Клиент: <a href=\"tg://user?id={user.id}\">{name}</a>\n"
+        f'Клиент: <a href="tg://user?id={user.id}">{name}</a>\n'
         f"Username: {username}\n"
         f"ID: <code>{user.id}</code>"
     )
-    reply_markup = keyboard(
-        [[("✍️ Ответить клиенту", f"admin:reply:{user.id}")]]
-    )
+    reply_markup = keyboard([[("✍️ Ответить клиенту", f"admin:reply:{user.id}")]])
     try:
         await bot.send_message(ADMIN_ID, context, reply_markup=reply_markup)
         await bot.copy_message(ADMIN_ID, message.chat.id, message.message_id)
@@ -390,21 +614,21 @@ async def receive_contact(message: Message, bot: Bot, state: FSMContext) -> None
 async def order_start(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     await state.set_state(OrderFlow.tariff)
-    text = """
+    text = f"""
 <b>ОФОРМЛЕНИЕ ЗАКАЗА 🤍</b>
 
 Шаг 1 из 4 — выберите тариф:
 
-MINI — 5 фото / 390 ₽
-STANDARD — 10 фото / 590 ₽
-PREMIUM — 20 фото / 990 ₽
+MINI — 5 фото / {TARIFFS["mini"]["stars"]} ⭐
+STANDARD — 10 фото / {TARIFFS["standard"]["stars"]} ⭐
+PREMIUM — 20 фото / {TARIFFS["premium"]["stars"]} ⭐
 ИНДИВИДУАЛЬНЫЙ — цена после просмотра
 """.strip()
     markup = keyboard(
         [
-            [("MINI — 390 ₽", "tariff:mini")],
-            [("STANDARD — 590 ₽", "tariff:standard")],
-            [("PREMIUM — 990 ₽", "tariff:premium")],
+            [(f"MINI — {TARIFFS['mini']['stars']} ⭐", "tariff:mini")],
+            [(f"STANDARD — {TARIFFS['standard']['stars']} ⭐", "tariff:standard")],
+            [(f"PREMIUM — {TARIFFS['premium']['stars']} ⭐", "tariff:premium")],
             [("Индивидуальный заказ", "tariff:individual")],
             [("⬅️ Главное меню", "menu:main")],
         ]
@@ -538,7 +762,9 @@ async def photos_done(callback: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
     files = data.get("files", [])
     if not files:
-        await callback.answer("Сначала отправьте хотя бы одну фотографию.", show_alert=True)
+        await callback.answer(
+            "Сначала отправьте хотя бы одну фотографию.", show_alert=True
+        )
         return
     tariff = TARIFFS[data["tariff"]]
     expected = tariff["photos"]
@@ -607,13 +833,21 @@ async def show_confirmation(
     safe_wishes = html.escape(wishes)
     text = (
         "<b>Проверьте заказ 🤍</b>\n\n"
-        f"Тариф: <b>{tariff['name']}</b> — {tariff['price']}\n"
+        f"Тариф: <b>{tariff['name']}</b> — {tariff_price_text(tariff)}\n"
         f"Стиль: <b>{style}</b>\n"
         f"Фотографий: <b>{files_count}</b>\n"
         f"Пожелания: {safe_wishes}\n\n"
-        "После подтверждения администратор проверит фотографии "
-        "и отправит реквизиты для оплаты."
     )
+    if tariff["stars"] is None:
+        text += (
+            "После подтверждения администратор просмотрит фотографии, "
+            "назначит цену в Stars и бот пришлёт счёт."
+        )
+    else:
+        text += (
+            "После подтверждения останется принять условия и оплатить "
+            "заказ через Telegram Stars."
+        )
     markup = keyboard(
         [
             [("✅ Подтвердить заказ", "order:confirm")],
@@ -634,7 +868,9 @@ async def receive_wishes(message: Message, state: FSMContext) -> None:
 
 @router.message(OrderFlow.wishes)
 async def wrong_wishes_content(message: Message) -> None:
-    await message.answer("Пожалуйста, напишите пожелания текстом или нажмите «Без пожеланий».")
+    await message.answer(
+        "Пожалуйста, напишите пожелания текстом или нажмите «Без пожеланий»."
+    )
 
 
 @router.callback_query(F.data == "order:no_wishes")
@@ -660,7 +896,9 @@ async def confirm_order(callback: CallbackQuery, state: FSMContext, bot: Bot) ->
         return
     required = {"tariff", "style", "files", "wishes"}
     if not required.issubset(data):
-        await callback.answer("Данные заказа потеряны. Начните оформление заново.", show_alert=True)
+        await callback.answer(
+            "Данные заказа потеряны. Начните оформление заново.", show_alert=True
+        )
         await state.clear()
         return
     await state.update_data(submitting=True)
@@ -678,26 +916,29 @@ async def confirm_order(callback: CallbackQuery, state: FSMContext, bot: Bot) ->
         style=data["style"],
         wishes=data["wishes"],
         files=files,
+        stars_amount=tariff["stars"],
     )
 
     safe_name = html.escape(user.full_name)
     username = f"@{html.escape(user.username)}" if user.username else "не указан"
     admin_text = (
         f"<b>🤍 НОВЫЙ ЗАКАЗ ORIVELA №{order_id}</b>\n\n"
-        f"Клиент: <a href=\"tg://user?id={user.id}\">{safe_name}</a>\n"
+        f'Клиент: <a href="tg://user?id={user.id}">{safe_name}</a>\n'
         f"Username: {username}\n"
         f"ID: <code>{user.id}</code>\n\n"
-        f"Тариф: <b>{tariff['name']}</b> — {tariff['price']}\n"
+        f"Тариф: <b>{tariff['name']}</b> — {tariff_price_text(tariff)}\n"
         f"Стиль: <b>{style}</b>\n"
         f"Файлов: <b>{len(files)}</b>\n"
-        f"Пожелания: {html.escape(data['wishes'])}"
+        f"Пожелания: {html.escape(data['wishes'])}\n"
+        "Оплата: <b>⏳ ожидается</b>"
     )
-    admin_markup = keyboard(
-        [
-            [("✍️ Ответить клиенту", f"admin:reply:{user.id}")],
-            [("✅ Заказ выполнен", f"admin:done:{order_id}")],
-        ]
-    )
+    admin_rows = [[("✍️ Ответить клиенту", f"admin:reply:{user.id}")]]
+    if tariff["stars"] is None:
+        admin_rows.append([("⭐ Назначить цену", f"admin:set_price:{order_id}")])
+    else:
+        admin_rows.append([("⭐ Напомнить об оплате", f"admin:payment:{order_id}")])
+    admin_rows.append([("✅ Заказ выполнен", f"admin:done:{order_id}")])
+    admin_markup = keyboard(admin_rows)
 
     delivered = True
     try:
@@ -715,27 +956,341 @@ async def confirm_order(callback: CallbackQuery, state: FSMContext, bot: Bot) ->
 
     await state.clear()
     if delivered:
-        text = (
-            f"<b>Ваш заказ №{order_id} принят 🤍</b>\n\n"
-            "Администратор проверит фотографии и свяжется с вами "
-            "для подтверждения стоимости и оплаты.\n\n"
-            "Обычный срок обработки — 1–3 дня после оплаты и согласования."
-        )
+        if tariff["stars"] is None:
+            text = (
+                f"<b>Ваш заказ №{order_id} принят 🤍</b>\n\n"
+                "Администратор просмотрит фотографии и назначит цену. "
+                "После этого бот пришлёт предложение принять условия "
+                "и оплатить заказ через Telegram Stars.\n\n"
+                "Обычный срок обработки — 1–3 дня после оплаты и согласования."
+            )
+            result_markup = main_menu()
+        else:
+            text = (
+                f"<b>Заказ №{order_id} сформирован 🤍</b>\n\n"
+                f"К оплате: <b>{tariff['stars']} ⭐</b>\n\n"
+                "Перед выставлением счёта ознакомьтесь с условиями. "
+                "Нажимая «Принимаю условия», вы подтверждаете согласие "
+                "и переходите к оплате."
+            )
+            result_markup = payment_keyboard(order_id)
     else:
         text = (
             f"Заказ №{order_id} сохранён, но уведомление администратору "
             "не доставлено. Пожалуйста, откройте «Связаться с нами» и повторите позже."
         )
+        result_markup = main_menu()
     try:
-        await callback.message.edit_text(text, reply_markup=main_menu())
+        await callback.message.edit_text(text, reply_markup=result_markup)
     except TelegramBadRequest:
-        await callback.message.answer(text, reply_markup=main_menu())
+        await callback.message.answer(text, reply_markup=result_markup)
+
+
+@router.callback_query(F.data.startswith("payment:terms:"))
+async def show_payment_terms(callback: CallbackQuery) -> None:
+    order_id = int(callback.data.rsplit(":", 1)[1])
+    order = get_order(order_id)
+    if order is None or int(order["user_id"]) != callback.from_user.id:
+        await callback.answer("Заказ не найден.", show_alert=True)
+        return
+    if order["payment_status"] == "paid":
+        await callback.answer("Этот заказ уже оплачен.", show_alert=True)
+        return
+    if order["stars_amount"] is None:
+        await callback.answer("Администратор ещё не назначил цену.", show_alert=True)
+        return
+    text = f"{TERMS_TEXT}\n\n<b>Заказ №{order_id}: {order['stars_amount']} ⭐</b>"
+    markup = keyboard(
+        [
+            [("✅ Принимаю условия", f"payment:accept:{order_id}")],
+            [("⬅️ Главное меню", "menu:main")],
+        ]
+    )
+    await replace_message(callback, text, markup)
+
+
+@router.callback_query(F.data.startswith("payment:accept:"))
+async def accept_terms_and_pay(callback: CallbackQuery, bot: Bot) -> None:
+    order_id = int(callback.data.rsplit(":", 1)[1])
+    order = get_order(order_id)
+    if order is None or int(order["user_id"]) != callback.from_user.id:
+        await callback.answer("Заказ не найден.", show_alert=True)
+        return
+    if order["payment_status"] == "paid":
+        await callback.answer("Этот заказ уже оплачен.", show_alert=True)
+        return
+    if order["stars_amount"] is None:
+        await callback.answer("Администратор ещё не назначил цену.", show_alert=True)
+        return
+    if not accept_order_terms(order_id, callback.from_user.id):
+        await callback.answer(
+            "Не удалось подтвердить условия. Попробуйте ещё раз.",
+            show_alert=True,
+        )
+        return
+    order = get_order(order_id)
+    await callback.answer("Формирую счёт…")
+    try:
+        await send_order_invoice(bot, order)
+    except TelegramAPIError:
+        logger.exception("Не удалось отправить счёт по заказу №%s", order_id)
+        await callback.message.answer(
+            "Не удалось сформировать счёт. Попробуйте ещё раз немного позже "
+            "или обратитесь в /paysupport.",
+            reply_markup=payment_keyboard(order_id),
+        )
+        return
+
+    text = (
+        f"<b>Счёт по заказу №{order_id} отправлен ниже 🤍</b>\n\n"
+        f"Сумма: <b>{order['stars_amount']} ⭐</b>\n"
+        "Нажмите кнопку оплаты в сообщении со счётом. "
+        "После успешной операции бот сразу пришлёт подтверждение."
+    )
+    markup = keyboard(
+        [
+            [("🔁 Отправить счёт ещё раз", f"payment:accept:{order_id}")],
+            [("🛟 Поддержка по оплате", "menu:contact")],
+            [("⬅️ Главное меню", "menu:main")],
+        ]
+    )
+    try:
+        await callback.message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest:
+        await callback.message.answer(text, reply_markup=markup)
+
+
+@router.pre_checkout_query()
+async def approve_pre_checkout(query: PreCheckoutQuery) -> None:
+    parsed = parse_invoice_payload(query.invoice_payload)
+    if parsed is None:
+        await query.answer(
+            ok=False,
+            error_message="Счёт повреждён. Запросите новый счёт в боте.",
+        )
+        return
+    order_id, user_id, stars_amount = parsed
+    order = get_order(order_id)
+    valid = (
+        order is not None
+        and int(order["user_id"]) == query.from_user.id == user_id
+        and order["payment_status"] != "paid"
+        and order["terms_accepted_at"] is not None
+        and order["stars_amount"] is not None
+        and int(order["stars_amount"]) == stars_amount == query.total_amount
+        and query.currency == "XTR"
+    )
+    if not valid:
+        await query.answer(
+            ok=False,
+            error_message=(
+                "Данные или стоимость заказа изменились. "
+                "Вернитесь в бот и запросите новый счёт."
+            ),
+        )
+        return
+    await query.answer(ok=True)
+
+
+@router.message(F.successful_payment)
+async def successful_payment(message: Message, bot: Bot) -> None:
+    payment = message.successful_payment
+    parsed = parse_invoice_payload(payment.invoice_payload)
+    if parsed is None:
+        logger.error("Получена оплата с неизвестным payload")
+        await message.answer(
+            "Оплата получена, но заказ не удалось определить автоматически. "
+            "Напишите в /paysupport."
+        )
+        return
+    order_id, user_id, stars_amount = parsed
+    order = get_order(order_id)
+    valid = (
+        order is not None
+        and message.from_user.id == user_id == int(order["user_id"])
+        and payment.currency == "XTR"
+        and payment.total_amount == stars_amount
+        and order["stars_amount"] is not None
+        and int(order["stars_amount"]) == stars_amount
+    )
+    if not valid:
+        logger.error("Несоответствие данных успешной оплаты заказа №%s", order_id)
+        await bot.send_message(
+            ADMIN_ID,
+            f"<b>⚠️ Требуется проверка оплаты</b>\n\n"
+            f"Заказ: №{order_id}\n"
+            f"Клиент: <code>{message.from_user.id}</code>\n"
+            f"Сумма: {payment.total_amount} {html.escape(payment.currency)}\n"
+            f"Charge ID: <code>{html.escape(payment.telegram_payment_charge_id)}</code>",
+        )
+        await message.answer(
+            "Оплата получена, но её нужно проверить вручную. "
+            "Администратор уже уведомлён."
+        )
+        return
+
+    changed = mark_order_paid(
+        order_id=order_id,
+        user_id=user_id,
+        telegram_payment_charge_id=payment.telegram_payment_charge_id,
+    )
+    if not changed:
+        await message.answer(
+            f"Оплата заказа №{order_id} уже учтена 🤍",
+            reply_markup=main_menu(),
+        )
+        return
+
+    tariff = TARIFFS.get(order["tariff"], {"name": order["tariff"]})
+    await message.answer(
+        f"<b>Оплата заказа №{order_id} прошла успешно ✅</b>\n\n"
+        f"Получено: <b>{stars_amount} ⭐</b>\n"
+        "Заказ передан в работу. Обычный срок обработки — 1–3 дня.",
+        reply_markup=main_menu(),
+    )
+    admin_markup = keyboard(
+        [
+            [("✍️ Ответить клиенту", f"admin:reply:{user_id}")],
+            [("✅ Заказ выполнен", f"admin:done:{order_id}")],
+        ]
+    )
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"<b>✅ ЗАКАЗ ORIVELA №{order_id} ОПЛАЧЕН</b>\n\n"
+            f'Клиент: <a href="tg://user?id={user_id}">'
+            f"{html.escape(order['full_name'])}</a>\n"
+            f"Тариф: <b>{tariff['name']}</b>\n"
+            f"Получено: <b>{stars_amount} ⭐</b>\n"
+            f"Charge ID для возможного возврата:\n"
+            f"<code>{html.escape(payment.telegram_payment_charge_id)}</code>",
+            reply_markup=admin_markup,
+        )
+    except TelegramAPIError:
+        logger.exception(
+            "Оплата заказа №%s сохранена, но администратор не уведомлён",
+            order_id,
+        )
+
+
+@router.callback_query(F.data.startswith("admin:payment:"))
+async def admin_payment_reminder(callback: CallbackQuery, bot: Bot) -> None:
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer(
+            "Эта кнопка доступна только администратору.", show_alert=True
+        )
+        return
+    order_id = int(callback.data.rsplit(":", 1)[1])
+    order = get_order(order_id)
+    if order is None:
+        await callback.answer("Заказ не найден.", show_alert=True)
+        return
+    if order["payment_status"] == "paid":
+        await callback.answer("Заказ уже оплачен.", show_alert=True)
+        return
+    if order["stars_amount"] is None:
+        await callback.answer("Сначала назначьте цену.", show_alert=True)
+        return
+    try:
+        await bot.send_message(
+            int(order["user_id"]),
+            f"<b>Оплата заказа ORIVELA №{order_id} 🤍</b>\n\n"
+            f"К оплате: <b>{order['stars_amount']} ⭐</b>\n\n"
+            "Ознакомьтесь с условиями и подтвердите согласие — "
+            "после этого бот выставит защищённый счёт Telegram Stars.",
+            reply_markup=payment_keyboard(order_id),
+        )
+    except TelegramAPIError:
+        logger.exception("Не удалось напомнить об оплате заказа №%s", order_id)
+        await callback.answer(
+            "Не удалось отправить сообщение клиенту.", show_alert=True
+        )
+        return
+    await callback.answer("Напоминание отправлено клиенту.")
+
+
+@router.callback_query(F.data.startswith("admin:set_price:"))
+async def admin_set_price_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer(
+            "Эта кнопка доступна только администратору.", show_alert=True
+        )
+        return
+    order_id = int(callback.data.rsplit(":", 1)[1])
+    order = get_order(order_id)
+    if order is None:
+        await callback.answer("Заказ не найден.", show_alert=True)
+        return
+    if order["payment_status"] == "paid":
+        await callback.answer("Заказ уже оплачен.", show_alert=True)
+        return
+    await state.set_state(AdminFlow.price)
+    await state.update_data(price_order_id=order_id)
+    await callback.message.answer(
+        f"<b>Назначение цены заказу №{order_id}</b>\n\n"
+        "Введите сумму в Telegram Stars целым числом от 5 до 100000.\n"
+        "Например: <code>700</code>\n\n"
+        "Для отмены: /cancel"
+    )
+    await callback.answer()
+
+
+@router.message(AdminFlow.price)
+async def admin_set_price(message: Message, state: FSMContext, bot: Bot) -> None:
+    if message.from_user.id != ADMIN_ID:
+        return
+    raw_value = (message.text or "").replace("⭐", "").strip()
+    if not raw_value.isdigit():
+        await message.answer(
+            "Введите только целое число Stars, например: <code>700</code>."
+        )
+        return
+    stars_amount = int(raw_value)
+    if not 5 <= stars_amount <= 100_000:
+        await message.answer("Сумма должна быть от 5 до 100000 Stars.")
+        return
+    data = await state.get_data()
+    order_id = int(data["price_order_id"])
+    if not set_order_stars_amount(order_id, stars_amount):
+        await state.clear()
+        await message.answer(
+            "Не удалось изменить цену: заказ не найден или уже оплачен."
+        )
+        return
+    order = get_order(order_id)
+    try:
+        await bot.send_message(
+            int(order["user_id"]),
+            f"<b>Цена индивидуального заказа №{order_id} согласована 🤍</b>\n\n"
+            f"К оплате: <b>{stars_amount} ⭐</b>\n\n"
+            "Ознакомьтесь с условиями и подтвердите согласие — "
+            "после этого бот выставит счёт.",
+            reply_markup=payment_keyboard(order_id),
+        )
+    except TelegramAPIError:
+        logger.exception("Не удалось отправить цену клиенту по заказу №%s", order_id)
+        await state.clear()
+        await message.answer(
+            "Цена сохранена, но сообщение клиенту не доставлено. "
+            "Попробуйте кнопку напоминания позже."
+        )
+        return
+    await state.clear()
+    await message.answer(
+        f"Цена <b>{stars_amount} ⭐</b> назначена заказу №{order_id}. "
+        "Клиенту отправлено предложение перейти к оплате.",
+        reply_markup=keyboard(
+            [[("⭐ Напомнить об оплате", f"admin:payment:{order_id}")]]
+        ),
+    )
 
 
 @router.callback_query(F.data.startswith("admin:reply:"))
 async def admin_reply_start(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Эта кнопка доступна только администратору.", show_alert=True)
+        await callback.answer(
+            "Эта кнопка доступна только администратору.", show_alert=True
+        )
         return
     user_id = int(callback.data.rsplit(":", 1)[1])
     await state.set_state(AdminFlow.reply)
@@ -765,12 +1320,20 @@ async def admin_send_reply(message: Message, state: FSMContext, bot: Bot) -> Non
 @router.callback_query(F.data.startswith("admin:done:"))
 async def admin_done(callback: CallbackQuery, bot: Bot) -> None:
     if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Эта кнопка доступна только администратору.", show_alert=True)
+        await callback.answer(
+            "Эта кнопка доступна только администратору.", show_alert=True
+        )
         return
     order_id = int(callback.data.rsplit(":", 1)[1])
     order = get_order(order_id)
     if order is None:
         await callback.answer("Заказ не найден.", show_alert=True)
+        return
+    if order["payment_status"] != "paid":
+        await callback.answer(
+            "Заказ ещё не оплачен. Сначала дождитесь оплаты.",
+            show_alert=True,
+        )
         return
     changed = finish_order(order_id)
     if not changed:
@@ -801,7 +1364,12 @@ async def admin_orders(message: Message) -> None:
         return
     lines = ["<b>Последние заказы ORIVELA</b>", ""]
     for order in orders:
-        status = "✅ готов" if order["status"] == "done" else "🆕 новый"
+        if order["status"] == "done":
+            status = "✅ готов"
+        elif order["payment_status"] == "paid":
+            status = "💳 оплачен"
+        else:
+            status = "⏳ ждёт оплату"
         tariff = TARIFFS.get(order["tariff"], {"name": order["tariff"]})
         lines.append(
             f"№{order['id']} • {status} • {html.escape(order['full_name'])} "
@@ -824,6 +1392,8 @@ async def on_startup(bot: Bot) -> None:
         [
             BotCommand(command="start", description="Главное меню"),
             BotCommand(command="cancel", description="Отменить действие"),
+            BotCommand(command="terms", description="Условия оплаты"),
+            BotCommand(command="paysupport", description="Поддержка по оплате"),
             BotCommand(command="myid", description="Показать мой Telegram ID"),
         ]
     )
@@ -833,6 +1403,7 @@ async def on_startup(bot: Bot) -> None:
         await bot.send_message(
             ADMIN_ID,
             "ORIVELA-бот запущен и готов принимать заказы 🤍\n\n"
+            "Оплата через Telegram Stars включена.\n"
             "Команда /orders покажет последние заказы.",
         )
     except (TelegramBadRequest, TelegramForbiddenError):
